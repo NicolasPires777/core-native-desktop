@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 
@@ -17,7 +18,7 @@
 /*
  * hex in [keymap.*] in the toml: the remote's scancode, truncated by ?mask=.
  *
- *   lirc://vivensis.dtv30?dev=/dev/lirc0&ttl=200&mask=0xffff
+ *   lirc://vivensis.dtv30?dev=/dev/lirc0&release=150&mask=0xffff
  *
  * ?mode= picks how the code arrives (default auto, in this order):
  *
@@ -32,39 +33,47 @@
  * scancode mode (ir_nec_bytes_to_scancode), so a keymap made on one box
  * holds on another.
  *
- * holding a key is kept alive by the ttl (?ttl=, default 200ms), renewed
- * on every frame; a NEC repeat arrives every ~108ms, so 200ms survives
- * losing one.
+ * key timing lives in driver_linux_lirc_track.c, the same for every mode:
+ *
+ *   ?release=150   ms of silence after the last frame that ends a press.
+ *                  a held NEC button sends a frame every ~108ms; raise it
+ *                  only for a remote that repeats slower. ?ttl= is the old
+ *                  name and still works.
+ *   ?repeat=1      0 = a held button is one tap, nothing more.
+ *   ?debounce=0    ms: the same code inside this window after the last
+ *                  frame is not a new tap. only for remotes that resend
+ *                  the full code while held AND sometimes lose a frame.
+ *
+ * ?timeout=20 sets the receiver's idle timeout (LIRC_SET_REC_TIMEOUT, ms)
+ * when the device allows it. many rc-core receivers only hand the samples
+ * over when they go idle, so the default kernel timeout (~125ms) would sit
+ * on every key press; 20ms is well above the longest space inside a NEC
+ * frame (4.5ms). ?timeout=0 leaves the kernel's value alone.
  *
  * ?strict=1 drops a NEC frame whose checksum (cmd vs ~cmd) does not check
  * out instead of taking it as NEC32. useful to tell whether the remote
  * really speaks NEC.
  *
- * ?debug=1 shows the decoded scancode; ?dump=1 also shows every raw
- * mode2 pulse/space — a NEC frame is ~67 lines, so only turn it on to
- * inspect the timing of a protocol the decoder did not recognize.
- *
- * IR has no release event: every frame becomes push(code, true, ttl) and
- * service_io releases the key once the ttl expires. a repeat frame only
- * extends the ttl (ttl_upsert), so holding the button holds the key.
+ * ?debug=1 shows every frame and the press/hold/release decisions with
+ * their timing; ?dump=1 also shows every raw mode2 pulse/space — a NEC
+ * frame is ~67 lines, so only turn it on to inspect an unknown protocol.
  */
 
 typedef struct {
     int        port;
     atomic_int running;
     int        retry_ms;
-    int        ttl_ms;
-    int        repeat;
+    int        timeout_ms;    /* receiver idle timeout to set, 0 = keep */
     int        debug;
     int        dump;          /* dump the raw mode2 pulse train */
     unsigned   decoder_flags;
-    int        repeat_frames; /* source marks a held key with repeat frames */
     uint32_t   mask;
     int        fd;
     uint32_t   mode;          /* mode in use */
     uint32_t   want_mode;     /* 0 = auto */
     const gamely_lirc_decoder_t *decoder;
     size_t     code_bytes;    /* read size in LIRCCODE */
+    gamely_lirc_track_t track;
     int        wake[2];
     int        connected;
     int        warn_open;     /* open() failure already logged */
@@ -80,6 +89,15 @@ static const struct { const char *name; const gamely_lirc_decoder_t *dec; } k_de
 };
 
 static const int k_decoder_count = (int)(sizeof(k_decoders) / sizeof(k_decoders[0]));
+
+static uint64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* -- searchparams -- */
 
 static int parse_param_str(const char *params, const char *key, char *out, size_t outsz)
 {
@@ -176,52 +194,37 @@ static void lirc_normalize_device(const char *in, char *out, size_t outsz)
         snprintf(out, outsz, "/dev/%s", in);
 }
 
-static void lirc_emit(lirc_instance_t *inst, uint32_t code, bool repeat)
+/* -- frames in, keys out -- */
+
+static void lirc_key(void *usr, uint32_t code, bool pressed, uint32_t ttl_ms)
 {
+    lirc_instance_t *inst = (lirc_instance_t *)usr;
+    gamely_daemon_input_push(code & inst->mask, pressed, ttl_ms);
+}
+
+static void lirc_frame(void *usr, uint32_t code, bool repeat)
+{
+    lirc_instance_t *inst = (lirc_instance_t *)usr;
     if (inst->debug)
         fprintf(stderr, "[core:debug:input] lirc %s scancode= 0x%08X repeat= %d\n",
                 lirc_mode_name(inst->mode), code, repeat);
-    gamely_daemon_input_push(code & inst->mask, true, (uint32_t)inst->ttl_ms);
+    gamely_lirc_track_frame(&inst->track, now_ms(), code, repeat, lirc_key, inst);
 }
-
-/*
- * a source that marks a held key with repeat frames (NEC, kernel scancode)
- * tells a new tap from "still holding": a data frame while the key is
- * already down becomes release+press, so every tap stays a tap no matter
- * how generous the ttl is. one that only resends the plain code cannot
- * tell them apart and rides on the ttl.
- */
-static void lirc_decoder_emit(void *usr, uint32_t scancode, bool repeat)
-{
-    lirc_instance_t *inst = (lirc_instance_t *)usr;
-
-    if (repeat && !inst->repeat) return;
-    if (!repeat && inst->repeat_frames)
-        gamely_daemon_input_push(scancode & inst->mask, false, 0);
-    lirc_emit(inst, scancode, repeat);
-}
-
-static void lirc_feed_scancode(lirc_instance_t *inst, const struct lirc_scancode *sc)
-{
-    lirc_decoder_emit(inst, (uint32_t)sc->scancode,
-                      (sc->flags & LIRC_SCANCODE_FLAG_REPEAT) != 0);
-}
-
-/* -- mode2: hand the pulse train to the protocol decoder -- */
 
 static void lirc_mode2_feed(lirc_instance_t *inst, uint32_t entry)
 {
-    uint32_t tag = LIRC_MODE2(entry);
-
-    if (inst->dump)
+    if (inst->dump) {
+        uint32_t tag = LIRC_MODE2(entry);
         fprintf(stderr, "[core:debug:input] lirc mode2 %s %u\n",
                 tag == LIRC_MODE2_PULSE   ? "pulse"   :
                 tag == LIRC_MODE2_SPACE   ? "space"   :
                 tag == LIRC_MODE2_TIMEOUT ? "timeout" : "other",
                 LIRC_VALUE(entry));
-
-    inst->decoder->feed(inst->port, entry, inst->decoder_flags, lirc_decoder_emit, inst);
+    }
+    inst->decoder->feed(inst->port, entry, inst->decoder_flags, lirc_frame, inst);
 }
+
+/* -- device -- */
 
 /* sleep timeout_ms, but wake at once if lirc_close writes to the self-pipe */
 static int lirc_sleep(lirc_instance_t *inst, int timeout_ms)
@@ -243,6 +246,33 @@ static int lirc_lirccode_len(lirc_instance_t *inst)
     }
     inst->code_bytes = (size_t)((bits + 7) / 8);
     return 0;
+}
+
+/*
+ * best-effort: shorten the receiver's idle timeout so samples are handed
+ * over right after each frame instead of after the kernel default.
+ */
+static void lirc_set_timeout(lirc_instance_t *inst, uint32_t features)
+{
+    uint32_t want, lo = 0, hi = 0;
+
+    if (inst->timeout_ms <= 0 || inst->mode == LIRC_MODE_LIRCCODE) return;
+    if (!(features & LIRC_CAN_SET_REC_TIMEOUT)) {
+        if (inst->debug)
+            fprintf(stderr, "[core:debug:input] lirc %s cannot set the rec timeout\n",
+                    inst->device);
+        return;
+    }
+
+    want = (uint32_t)inst->timeout_ms * 1000u;
+    if (ioctl(inst->fd, LIRC_GET_MIN_TIMEOUT, &lo) == 0 && want < lo) want = lo;
+    if (ioctl(inst->fd, LIRC_GET_MAX_TIMEOUT, &hi) == 0 && hi && want > hi) want = hi;
+
+    if (ioctl(inst->fd, LIRC_SET_REC_TIMEOUT, &want) != 0)
+        fprintf(stderr, "[core:input:lirc] LIRC_SET_REC_TIMEOUT %uus failed: %s (%s)\n",
+                want, inst->device, strerror(errno));
+    else if (inst->debug)
+        fprintf(stderr, "[core:debug:input] lirc %s rec timeout= %uus\n", inst->device, want);
 }
 
 /*
@@ -291,8 +321,8 @@ static int lirc_set_mode(lirc_instance_t *inst)
                 lirc_mode_name(inst->mode), inst->device, strerror(errno));
         return -1;
     }
-    inst->repeat_frames = inst->mode == LIRC_MODE_MODE2 ? inst->decoder->repeat_frames
-                        : inst->mode == LIRC_MODE_SCANCODE;
+
+    lirc_set_timeout(inst, features);
     inst->decoder->reset(inst->port);
     return 0;
 }
@@ -368,6 +398,7 @@ static int lirc_try_connect(lirc_instance_t *inst)
 
 static void lirc_disconnect(lirc_instance_t *inst)
 {
+    gamely_lirc_track_flush(&inst->track, lirc_key, inst);
     close(inst->fd);
     inst->fd        = -1;
     inst->warn_open = 0;
@@ -380,38 +411,36 @@ static void lirc_disconnect(lirc_instance_t *inst)
     }
 }
 
-static int lirc_read_once(lirc_instance_t *inst)
+/* drains everything the device has: a burst of frames is handled in one go */
+static int lirc_read_all(lirc_instance_t *inst)
 {
-    ssize_t got;
+    for (;;) {
+        ssize_t got;
 
-    if (inst->mode == LIRC_MODE_SCANCODE) {
-        struct lirc_scancode sc;
-        got = read(inst->fd, &sc, sizeof(sc));
-        if (got == (ssize_t)sizeof(sc)) {
-            lirc_feed_scancode(inst, &sc);
-            return 0;
-        }
-    } else if (inst->mode == LIRC_MODE_MODE2) {
-        uint32_t buf[128];
-        got = read(inst->fd, buf, sizeof(buf));
-        if (got > 0) {
-            for (size_t i = 0; i < (size_t)got / sizeof(buf[0]); i++)
+        if (inst->mode == LIRC_MODE_SCANCODE) {
+            struct lirc_scancode sc[16];
+            got = read(inst->fd, sc, sizeof(sc));
+            for (ssize_t i = 0; got > 0 && i < got / (ssize_t)sizeof(sc[0]); i++)
+                lirc_frame(inst, (uint32_t)sc[i].scancode,
+                           (sc[i].flags & LIRC_SCANCODE_FLAG_REPEAT) != 0);
+        } else if (inst->mode == LIRC_MODE_MODE2) {
+            uint32_t buf[256];
+            got = read(inst->fd, buf, sizeof(buf));
+            for (ssize_t i = 0; got > 0 && i < got / (ssize_t)sizeof(buf[0]); i++)
                 lirc_mode2_feed(inst, buf[i]);
-            return 0;
+        } else {
+            /* same read as lircd: the bytes land in the low part of the integer */
+            uint64_t raw = 0;
+            got = read(inst->fd, &raw, inst->code_bytes);
+            if (got == (ssize_t)inst->code_bytes)
+                lirc_frame(inst, (uint32_t)raw, false);
         }
-    } else {
-        /* same read as lircd: the bytes land in the low part of the integer */
-        uint64_t raw = 0;
-        got = read(inst->fd, &raw, inst->code_bytes);
-        if (got == (ssize_t)inst->code_bytes) {
-            lirc_emit(inst, (uint32_t)raw, false);
-            return 0;
-        }
-    }
 
-    if (got < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
-    if (got > 0) return 0; /* short read: the kernel hands out whole records */
-    return -1;
+        if (got > 0) continue;
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        return -1;   /* 0 = device gone, or a real error */
+    }
 }
 
 static void *lirc_thread(void *arg)
@@ -426,29 +455,34 @@ static void *lirc_thread(void *arg)
             }
         }
 
+        /* wake for input, for close, or when a held key is due for release */
         struct pollfd pfd[2] = {
             { .fd = inst->wake[0], .events = POLLIN },
             { .fd = inst->fd,      .events = POLLIN }
         };
-        int n = poll(pfd, 2, -1);
+        int n = poll(pfd, 2, gamely_lirc_track_wait(&inst->track, now_ms()));
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (pfd[0].revents) break;
-        if (pfd[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+
+        if (pfd[1].revents & POLLIN) {
+            if (lirc_read_all(inst) != 0) {
+                lirc_disconnect(inst);
+                if (lirc_sleep(inst, inst->retry_ms) != 0) break;
+                continue;
+            }
+        } else if (pfd[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             lirc_disconnect(inst);
             if (lirc_sleep(inst, inst->retry_ms) != 0) break;
             continue;
         }
-        if (!(pfd[1].revents & POLLIN)) continue;
 
-        if (lirc_read_once(inst) != 0) {
-            lirc_disconnect(inst);
-            if (lirc_sleep(inst, inst->retry_ms) != 0) break;
-        }
+        gamely_lirc_track_tick(&inst->track, now_ms(), lirc_key, inst);
     }
 
+    gamely_lirc_track_flush(&inst->track, lirc_key, inst);
     if (inst->fd >= 0) {
         close(inst->fd);
         inst->fd = -1;
@@ -474,22 +508,34 @@ static bool lirc_open(int port, const char *searchparams)
 
     memset(inst, 0, sizeof(*inst));
     lirc_normalize_device(device, inst->device, sizeof(inst->device));
-    inst->port      = port;
-    inst->fd        = -1;
-    inst->retry_ms  = parse_param_int(searchparams, "retry", 1000);
-    inst->ttl_ms    = parse_param_int(searchparams, "ttl", 200);
-    inst->repeat    = parse_param_int(searchparams, "repeat", 1) != 0;
-    inst->debug     = parse_param_int(searchparams, "debug", 0) != 0;
-    inst->dump      = parse_param_int(searchparams, "dump", 0) != 0;
+    inst->port       = port;
+    inst->fd         = -1;
+    inst->retry_ms   = parse_param_int(searchparams, "retry", 1000);
+    inst->timeout_ms = parse_param_int(searchparams, "timeout", 20);
+    inst->debug      = parse_param_int(searchparams, "debug", 0) != 0;
+    inst->dump       = parse_param_int(searchparams, "dump", 0) != 0;
     inst->decoder_flags = (inst->debug ? GAMELY_LIRC_DEBUG : 0u)
                         | (parse_param_int(searchparams, "strict", 0) ? GAMELY_LIRC_STRICT : 0u);
-    inst->mask      = parse_param_hex(searchparams, "mask", 0xFFFFFFFFu);
-    inst->want_mode = parse_param_mode(searchparams);
-    inst->decoder   = parse_param_protocol(searchparams);
+    inst->mask       = parse_param_hex(searchparams, "mask", 0xFFFFFFFFu);
+    inst->want_mode  = parse_param_mode(searchparams);
+    inst->decoder    = parse_param_protocol(searchparams);
     if (!inst->decoder) return false;
     if (inst->retry_ms < 50) inst->retry_ms = 50;
-    if (inst->ttl_ms < 1)    inst->ttl_ms = 1;  /* ttl=0 would latch the key down */
     if (inst->mask == 0)     inst->mask = 0xFFFFFFFFu;
+
+    int release  = parse_param_int(searchparams, "release",
+                   parse_param_int(searchparams, "ttl", 150));
+    int debounce = parse_param_int(searchparams, "debounce", 0);
+    if (release < 20)   release = 20;    /* shorter than a frame: every hold would flicker */
+    if (release > 2000) release = 2000;
+    if (debounce < 0)   debounce = 0;
+
+    gamely_lirc_track_reset(&inst->track);
+    inst->track.release_ms  = (uint32_t)release;
+    inst->track.debounce_ms = (uint32_t)debounce;
+    inst->track.safety_ms   = (uint32_t)(release * 4 > 600 ? release * 4 : 600);
+    inst->track.repeat      = parse_param_int(searchparams, "repeat", 1) != 0;
+    inst->track.debug       = inst->debug != 0;
 
     if (pipe(inst->wake) != 0) {
         fprintf(stderr, "[core:input:lirc] pipe failed (%s)\n", strerror(errno));
@@ -506,9 +552,10 @@ static bool lirc_open(int port, const char *searchparams)
     }
 
     /* success even with the device missing: the thread keeps retrying */
-    fprintf(stderr, "[core:input:lirc] %s mode=%s protocol=%s retry=%dms ttl=%dms mask=0x%08X repeat=%d (port=%d)\n",
+    fprintf(stderr, "[core:input:lirc] %s mode=%s protocol=%s release=%dms debounce=%dms "
+                    "repeat=%d timeout=%dms mask=0x%08X (port=%d)\n",
             inst->device, lirc_mode_name(inst->want_mode), inst->decoder->name,
-            inst->retry_ms, inst->ttl_ms, inst->mask, inst->repeat, port);
+            release, debounce, inst->track.repeat, inst->timeout_ms, inst->mask, port);
     return true;
 }
 

@@ -8,11 +8,19 @@
 /*
  * NEC over MODE2. frame: 9ms + 4.5ms header, 32 bits (addr, ~addr, cmd,
  * ~cmd) LSB first, stop pulse, gap. repeat frame: 9ms + 2.25ms + pulse,
- * carries no data — resends the last code.
+ * carries no data — "still holding the last code". a held button sends one
+ * frame every ~108ms.
  *
  * all the information lives in the SPACE durations; the 560us pulses are
  * just separators. decoding from spaces alone costs nothing and tolerates
- * a receiver that reports skewed pulses or drops entries.
+ * a receiver that reports skewed pulses.
+ *
+ * the frame is reported on its 32nd bit, not after the trailing gap: that
+ * is the earliest moment the code is known, and the gap would add the
+ * receiver's idle timeout to every key press.
+ *
+ * whether a repeat belongs to a press still going on is not decided here:
+ * the tracker (driver_linux_lirc_track.c) owns every timing rule.
  */
 
 /* in us. wide tolerance: a cheap receiver easily gets the length wrong */
@@ -22,25 +30,10 @@
 #define NEC_HDR_SPACE_MAX   5500
 #define NEC_RPT_SPACE_MIN   1800
 #define NEC_RPT_SPACE_MAX   2800
+#define NEC_BIT_PULSE_MAX   1200   /* 560 nominal; longer is not a bit */
 #define NEC_BIT_SPACE_MIN    250
 #define NEC_BIT_SPACE_MAX   2400
 #define NEC_BIT_ONE_MIN     1120   /* halfway between 560 (0) and 1690 (1) */
-
-/*
- * a NEC repeat arrives every ~108ms while the button is held, separated
- * from the previous frame by a 40-96ms gap. a "repeat" after a long
- * silence is not a repeat, it is noise that happened to match the shape —
- * re-emitting on that holds the key down forever, since every emission
- * renews the ttl.
- *
- * the gap accumulates every idle space and timeout since the last
- * accepted frame: a receiver reports idle either as a saturated space
- * (0xFFFFFF = 16.7s) or, under rc-core, as repeated LIRC_TIMEOUT of
- * dev->timeout (125ms by default), and one entry on its own reads any
- * amount of silence as a single 125ms gap. 250ms of slack: twice the real
- * worst case.
- */
-#define NEC_RPT_MAX_GAP_US 250000
 
 enum { NEC_IDLE = 0, NEC_HDR_SPACE, NEC_BITS };
 
@@ -50,7 +43,6 @@ typedef struct {
     uint32_t bits;
     uint32_t last;
     int      have_last;
-    uint32_t gap_us;     /* silence since the last accepted frame */
 } nec_state_t;
 
 static nec_state_t g_nec[LIRC_MAX_INSTANCES];
@@ -62,20 +54,11 @@ static void nec_frame_reset(nec_state_t *st)
     st->bits  = 0;
 }
 
-static void nec_gap_add(nec_state_t *st, uint32_t us)
-{
-    uint64_t acc = (uint64_t)st->gap_us + us;
-    st->gap_us = acc > LIRC_VALUE_MASK ? LIRC_VALUE_MASK : (uint32_t)acc;
-}
-
 /* the driver's reset is a new session: nothing from before may be repeated */
 static void nec_reset(int port)
 {
     if (port < 0 || port >= LIRC_MAX_INSTANCES) return;
-    nec_frame_reset(&g_nec[port]);
-    g_nec[port].last      = 0;
-    g_nec[port].have_last = 0;
-    g_nec[port].gap_us    = 0;
+    memset(&g_nec[port], 0, sizeof(g_nec[port]));
 }
 
 /*
@@ -109,9 +92,9 @@ static void nec_feed(int port, uint32_t entry, unsigned flags,
 
     if (tag == LIRC_MODE2_FREQUENCY) return;
 
+    /* the receiver went idle or lost samples: whatever frame was open is gone */
     if (tag == LIRC_MODE2_TIMEOUT || tag == LIRC_MODE2_OVERFLOW) {
         nec_frame_reset(st);
-        nec_gap_add(st, val);
         return;
     }
 
@@ -119,59 +102,58 @@ static void nec_feed(int port, uint32_t entry, unsigned flags,
         if (val >= NEC_HDR_PULSE_MIN && val <= NEC_HDR_PULSE_MAX) {
             nec_frame_reset(st);
             st->state = NEC_HDR_SPACE;
+        } else if (st->state == NEC_BITS && val > NEC_BIT_PULSE_MAX) {
+            nec_frame_reset(st);   /* not a bit pulse: frame broken */
         } else if (val > NEC_HDR_PULSE_MAX) {
-            nec_frame_reset(st);  /* pulse too long to be NEC */
+            nec_frame_reset(st);   /* too long to be NEC */
         }
-        return;                   /* bit pulse: ignored on purpose */
+        return;
     }
 
+    /* LIRC_MODE2_SPACE */
     switch (st->state) {
     case NEC_HDR_SPACE:
         if (val >= NEC_HDR_SPACE_MIN && val <= NEC_HDR_SPACE_MAX) {
             st->state = NEC_BITS;
-        } else if (val >= NEC_RPT_SPACE_MIN && val <= NEC_RPT_SPACE_MAX) {
-            if (st->have_last && st->gap_us <= NEC_RPT_MAX_GAP_US) {
-                st->gap_us = 0;
-                emit(usr, st->last, true);
-            } else if (st->have_last && (flags & GAMELY_LIRC_DEBUG)) {
-                fprintf(stderr, "[core:debug:input] nec repeat dropped gap= %uus\n",
-                        st->gap_us);
-            }
-            nec_frame_reset(st);
-        } else {
-            nec_frame_reset(st);
+            return;
         }
-        break;
+        if (val >= NEC_RPT_SPACE_MIN && val <= NEC_RPT_SPACE_MAX && st->have_last)
+            emit(usr, st->last, true);
+        nec_frame_reset(st);
+        return;
 
     case NEC_BITS:
         if (val > NEC_BIT_SPACE_MAX || val < NEC_BIT_SPACE_MIN) {
-            nec_frame_reset(st);   /* not a bit space: frame came out incomplete */
-            break;
+            if (flags & GAMELY_LIRC_DEBUG)
+                fprintf(stderr, "[core:debug:input] nec frame cut at bit %d (space %uus)\n",
+                        st->bit, val);
+            nec_frame_reset(st);
+            return;
         }
         if (val >= NEC_BIT_ONE_MIN)
             st->bits |= 1u << st->bit;
-        if (++st->bit == 32) {
+        if (++st->bit < 32)
+            return;
+        {
             uint32_t bits = st->bits;
             /* NEC sends cmd and ~cmd: a frame that does not check out is
-             * either a real NEC32 (Apple, TiVo) or garbage — pulse train
-             * cut in half, fast button switch, noise. ?strict=1 drops it. */
-            bool ok = ((uint8_t)((bits >> 16) ^ (bits >> 24)) == 0xFF);
+             * either a real NEC32 (Apple, TiVo) or garbage. ?strict=1 drops it */
+            bool ok = (uint8_t)((bits >> 16) ^ (bits >> 24)) == 0xFF;
             nec_frame_reset(st);
             if (!ok && (flags & GAMELY_LIRC_DEBUG))
                 fprintf(stderr, "[core:debug:input] nec checksum fail raw= 0x%08X%s\n",
                         bits, (flags & GAMELY_LIRC_STRICT) ? " (dropped)" : "");
-            if (!ok && (flags & GAMELY_LIRC_STRICT)) break;
-            st->gap_us    = 0;
+            if (!ok && (flags & GAMELY_LIRC_STRICT))
+                return;
             st->last      = nec_scancode(bits);
             st->have_last = 1;
             emit(usr, st->last, false);
         }
-        break;
+        return;
 
     default:
-        nec_gap_add(st, val);
-        break;
+        return;   /* idle space between frames */
     }
 }
 
-const gamely_lirc_decoder_t gamely_lirc_decoder_nec = { "nec", true, nec_reset, nec_feed };
+const gamely_lirc_decoder_t gamely_lirc_decoder_nec = { "nec", nec_reset, nec_feed };
